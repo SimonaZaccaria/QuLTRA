@@ -480,6 +480,34 @@ def irrotational_phi_ext(netlist, loops):
     return result
 
 
+def irrotational_b_components(netlist, loops):
+    """
+    Coefficienti b del gauge irrotazionale per ogni componente e per ogni loop
+    (flusso unitario in un loop alla volta).
+
+    Returns
+    -------
+    dict : componente -> numpy.ndarray
+        J, L        : shape (n_loops,)
+        CPW         : shape (n_loops, 2)  [x=0 (node_plus), x=l (node_minus)]
+        CPW_coupler : shape (n_loops, 4)  [linea 0 x=0, linea 0 x=l, linea 1 x=0, linea 1 x=l]
+    """
+    loops = _as_pairs(loops)
+    B, eq_netlist, mapping = irrotational_b(netlist, loops)
+    result = {}
+    for comp in netlist:
+        m = mapping.get(id(comp))
+        if m is None:
+            continue
+        if isinstance(comp, (J, L)):
+            result[comp] = B[m['branch'], :].copy()
+        elif isinstance(comp, CPW):
+            result[comp] = B[[m['x_0'], m['x_l']], :].T.copy()
+        elif isinstance(comp, CPW_coupler):
+            result[comp] = B[m['ends'], :].T.copy()
+    return result
+
+
 def assign_irrotational_fluxes(netlist, loops):
     """
     Calcola i flussi esterni nel gauge irrotazionale e li assegna ai componenti della netlist

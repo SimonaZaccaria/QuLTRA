@@ -100,7 +100,7 @@ def zero_algo_complete(admittance,guess_points):
     
     return zero_points_final_reduced
 
-def remove_duplicates(values, tol=1e-10):
+def remove_duplicates(values, tol=1e-6): #1e-10
     values = sorted(values)
     result = []
     for v in values:
@@ -108,7 +108,7 @@ def remove_duplicates(values, tol=1e-10):
             result.append(v)
     return result
 
-def remove_complex_duplicates(values, tol=1e-10):
+def remove_complex_duplicates(values, tol=1e-6):
     values = sorted(values, key=lambda x: x[0])  # Sort by the real part
     result = []
     for v in values:
@@ -116,7 +116,7 @@ def remove_complex_duplicates(values, tol=1e-10):
             result.append(v)
     return result
 
-def there_are_duplicates(values, tol=1e-10):
+def there_are_duplicates(values, tol=1e-6):
     values = sorted(values, key=lambda x: x[0])
     for i in range(1, len(values)):
         if abs(values[i][0] - values[i - 1][0]) <= tol:

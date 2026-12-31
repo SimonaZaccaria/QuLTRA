@@ -690,6 +690,29 @@ class QCircuit:
             return nofluxes_hamiltonian(self,excitations,taylor,order)
 
 
+    def time_dependent_hamiltonian(self, excitations, fluxes, tlist=None):
+        """
+        Time-dependent Hamiltonian in the irrotational gauge, ready for the QuTiP solvers.
+
+        Parameters
+        ----------
+        excitations : int or list of int
+            Number of levels for each mode.
+        fluxes : list
+            One element per loop, in the same order as `loops`: either an array of phases
+            2*pi*Phi(t)/Phi0 sampled on `tlist`, or a function phi(t) with t in seconds.
+        tlist : array, optional
+            Times [s]. Required if at least one flux is given as an array.
+
+        Returns
+        -------
+        qutip.QobjEvo
+            Hamiltonian in rad/s (2*pi times the Hamiltonian in Hz), time in seconds.
+        """
+        from .simulations.fluxes_simulation import time_dependent_hamiltonian
+        return time_dependent_hamiltonian(self, excitations, fluxes, tlist)
+
+
 class loop:
     """
     Loop fondamentale (non contiene altri loop) con flusso esterno dipendente dal tempo.

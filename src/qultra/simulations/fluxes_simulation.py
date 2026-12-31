@@ -1,5 +1,5 @@
 import numpy as np
-from qutip import destroy, qeye, tensor
+from qutip import destroy, qeye, tensor, QobjEvo
 from copy import deepcopy
 import numbers
 
@@ -248,3 +248,190 @@ def fluxes_hamiltonian(circuit: QCircuit, excitations):
 
     H_total = H_lin - H_nl
     return 0.5 * (H_total + H_total.dag())  # elimina residui numerici non hermitiani
+
+
+# ---------------------------------------------------------------------------
+# Hamiltoniana dipendente dal tempo
+# ---------------------------------------------------------------------------
+
+def _static_phi_ext(comp):
+    """Flusso statico del componente (quello assegnato dall'utente, senza il contributo dei loop)."""
+    return comp._phi_ext_static if hasattr(comp, "_phi_ext_static") else comp.phi_ext
+
+
+def _as_array(phi, n):
+    """phi_ext statico come array di lunghezza n ([] -> zeri)."""
+    if np.isscalar(phi):
+        return np.array([float(phi)])
+    return np.zeros(n) if len(phi) == 0 else np.asarray(phi, dtype=float)
+
+
+def _coefficient(values_or_funcs, weights, kind, tlist):
+    """
+    Coefficiente temporale di un termine: g(sum_e w_e * phi_e(t)) con g = identita', sin o cos - 1.
+    Ogni phi_e puo' essere un array (campionato su tlist) o una funzione phi_e(t).
+    Restituisce un array su tlist se tutti i flussi sono array, altrimenti una funzione di t.
+    """
+    g = {'lin': lambda x: x, 'sin': np.sin, 'cos': lambda x: np.cos(x) - 1.0}[kind]
+    if all(not callable(f) for f in values_or_funcs):
+        total = sum(w * np.asarray(f, dtype=float) for w, f in zip(weights, values_or_funcs))
+        return g(total)
+
+    def coeff(t):
+        total = 0.0
+        for w, f in zip(weights, values_or_funcs):
+            if w == 0:
+                continue
+            total += w * (f(t) if callable(f) else np.interp(t, tlist, f))
+        return g(total)
+    return coeff
+
+
+def time_dependent_hamiltonian(circuit: QCircuit, excitations, fluxes, tlist=None):
+    """
+    Hamiltoniana dipendente dal tempo nel gauge irrotazionale, pronta per i risolutori di QuTiP:
+
+        H(t) = H0 + sum_e phi_e(t) H1_e + sum_J [ sin(d_J(t)) S_J + (cos(d_J(t)) - 1) C_J ]
+
+    con d_J(t) = sum_e b_J^e phi_e(t), S_J = N^2 Ej sin(phi_J/N + phi_s), C_J = -N^2 Ej cos(phi_J/N + phi_s).
+    H0 e' l'Hamiltoniana con i soli flussi statici. Il risultato e' esatto (nessuno sviluppo).
+
+    Parameters
+    ----------
+    circuit : QCircuit
+        Circuito con i loop (circuit.loops) che portano il flusso dipendente dal tempo.
+    excitations : int or list of int
+        Numero di livelli per modo.
+    fluxes : list
+        Un elemento per loop, nello stesso ordine di circuit.loops: un array di fasi
+        2*pi*Phi(t)/Phi0 campionato su tlist, oppure una funzione phi(t) con t in secondi.
+        Il valore loop.flux non viene usato.
+    tlist : array, optional
+        Tempi [s]; obbligatorio se almeno un flusso e' dato come array.
+
+    Returns
+    -------
+    qutip.QobjEvo
+        Hamiltoniana in rad/s (cioe' 2*pi * H[Hz]), con il tempo in secondi.
+    """
+    from .irrotational_gauge import irrotational_b_components
+
+    loops = circuit.loops
+    if not loops:
+        raise ValueError("The circuit has no loops: define them with QCircuit(..., loops=[...])")
+    if len(fluxes) != len(loops):
+        raise ValueError(f"fluxes must have one element per loop ({len(loops)}), got {len(fluxes)}")
+    if any(not callable(f) for f in fluxes):
+        if tlist is None:
+            raise ValueError("tlist is required when a flux is given as an array")
+        tlist = np.asarray(tlist, dtype=float)
+        for f in fluxes:
+            if not callable(f) and len(f) != len(tlist):
+                raise ValueError("each flux array must have the same length as tlist")
+
+    modes = circuit.mode_frequencies()  # GHz
+    if isinstance(excitations, numbers.Number):
+        number_of_excitations = [excitations for _ in range(len(modes))]
+    elif isinstance(excitations, list):
+        if len(excitations) != len(modes):
+            raise ValueError("The length of the list of excitations must be equal to the number of modes")
+        number_of_excitations = excitations
+    else:
+        raise ValueError("excitations must be a number or a list of numbers")
+
+    comp = circuit.netlist
+    n_loops = len(loops)
+    b = irrotational_b_components(comp, loops)
+
+    # componenti che servono: tutte le giunzioni; L, CPW, coupler con flusso statico o b non nullo
+    def needed(c):
+        return _has_flux(_static_phi_ext(c)) or (c in b and np.any(b[c] != 0))
+    junction_index = [i for i, c in enumerate(comp) if isinstance(c, J)]
+    inductor_index = [i for i, c in enumerate(comp) if isinstance(c, L) and needed(c)]
+    cpw_index = [i for i, c in enumerate(comp) if isinstance(c, CPW) and needed(c)]
+    coupler_index = [i for i, c in enumerate(comp) if isinstance(c, CPW_coupler) and needed(c)]
+
+    vecs = _phase_fixed_eigenvectors(circuit)
+    E_tot = circuit.total_inductive_energy()
+    scaling = (constants.phi0 / (2 * np.pi))**2 / constants.h
+    scaling_cpw = (constants.phi0 / (2 * np.pi)) / constants.h
+
+    qeye_list = [qeye(n) for n in number_of_excitations]
+    operators = []
+    H0 = 0
+    for index, mode in enumerate(modes):
+        a_to_tensor = deepcopy(qeye_list)
+        a_to_tensor[index] = destroy(number_of_excitations[index])
+        a = tensor(a_to_tensor)
+        operators.append(a)
+        H0 += 1e9 * mode * a.dag() * a
+    zero = 0 * operators[0]
+
+    # operatori lineari per unita' di phi_ext: lin[(k, estremo)] [Hz]
+    lin = {}
+    if inductor_index:
+        p_ind = _inductor_epr(circuit, inductor_index, vecs, E_tot)
+        s_ind = _sign_matrix(circuit, inductor_index, vecs)
+        for j, k in enumerate(inductor_index):
+            op = zero
+            for m, a in enumerate(operators):
+                op = op + s_ind[m, j] * np.sqrt(p_ind[m, j] * modes[m] * 1e9 / (2 * comp[k].El())) * (a + a.dag())
+            lin[(k, 0)] = (scaling / comp[k].L_value) * op
+    if cpw_index:
+        I0, Il = _cpw_zpf_currents(circuit, cpw_index, vecs, E_tot)
+        for j, k in enumerate(cpw_index):
+            for e, I in enumerate((I0, Il)):
+                lin[(k, e)] = sum(scaling_cpw * I[m, j] * (a + a.dag()) for m, a in enumerate(operators))
+    if coupler_index:
+        I_c = _coupler_zpf_currents(circuit, coupler_index, vecs, E_tot)
+        for j, k in enumerate(coupler_index):
+            for e in range(4):
+                lin[(k, e)] = sum(scaling_cpw * I_c[m, j, e] * (a + a.dag()) for m, a in enumerate(operators))
+
+    # parte lineare: statica in H0, dinamica in H1_e
+    H1 = [zero for _ in range(n_loops)]
+    for k in inductor_index + cpw_index + coupler_index:
+        c = comp[k]
+        n_ends = 1 if isinstance(c, L) else (2 if isinstance(c, CPW) else 4)
+        static = _as_array(_static_phi_ext(c), n_ends)
+        bk = b.get(c, np.zeros((n_loops,) if n_ends == 1 else (n_loops, n_ends)))
+        bk = np.asarray(bk, dtype=float).reshape(n_loops, n_ends)
+        for e in range(n_ends):
+            H0 = H0 + static[e] * lin[(k, e)]
+            for l in range(n_loops):
+                if bk[l, e] != 0:
+                    H1[l] = H1[l] + bk[l, e] * lin[(k, e)]
+
+    # giunzioni
+    junction_terms = []
+    if junction_index:
+        _, p = circuit.run_epr()
+        s = _sign_matrix(circuit, junction_index, vecs)
+        for j, k in enumerate(junction_index):
+            Jc = comp[k]
+            phi = zero
+            for m, a in enumerate(operators):
+                phi = phi + s[m, j] * np.sqrt(p[m, j] * modes[m] * 1e9 / (2 * Jc.Ej())) * (a + a.dag())
+            phi_s = float(_static_phi_ext(Jc))
+            eip = np.exp(1j * phi_s) * (1j * phi / Jc.N).expm()
+            emp = np.exp(-1j * phi_s) * (-1j * phi / Jc.N).expm()
+            C_J = -Jc.N**2 * Jc.Ej() * (eip + emp) / 2          # -N^2 Ej cos(x)
+            S_J = Jc.N**2 * Jc.Ej() * (eip - emp) / 2j          #  N^2 Ej sin(x)
+            H0 = H0 + C_J - Jc.Ej() * phi**2 / 2
+            bJ = np.asarray(b.get(Jc, np.zeros(n_loops)), dtype=float)
+            if np.any(bJ != 0):
+                junction_terms.append((S_J, C_J, bJ))
+
+    herm = lambda X: 0.5 * (X + X.dag())
+    w = 2 * np.pi                                  # Hz -> rad/s
+    terms = [w * herm(H0)]
+    for l in range(n_loops):
+        if H1[l].norm() > 0:
+            weights = np.zeros(n_loops); weights[l] = 1.0
+            terms.append([w * herm(H1[l]), _coefficient(fluxes, weights, 'lin', tlist)])
+    for S_J, C_J, bJ in junction_terms:
+        terms.append([w * herm(S_J), _coefficient(fluxes, bJ, 'sin', tlist)])
+        terms.append([w * herm(C_J), _coefficient(fluxes, bJ, 'cos', tlist)])
+
+    arrays = any(not callable(f) for f in fluxes)
+    return QobjEvo(terms, tlist=tlist) if arrays else QobjEvo(terms)

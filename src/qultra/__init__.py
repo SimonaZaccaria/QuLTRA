@@ -11,7 +11,7 @@ from .components.new_cpw import new_CPW
 from .components.new_cpw_coupler import new_CPW_coupler
 
 #circuit
-from .core import QCircuit
+from .core import QCircuit, loop
 
 #simulations
 from .simulations.nofluxes_simulation import nofluxes_hamiltonian
