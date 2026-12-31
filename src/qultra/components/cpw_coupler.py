@@ -57,6 +57,8 @@ class CPW_coupler:
         List of CPW segments' width [um]
     l : float
         Physical length of the coupler [m].
+     phi_ext : list of float, optional
+        External applied phase at the four ends of the two lines, in the same order as the nodes. Default is None.
 
     Attributes
     ----------
@@ -72,17 +74,22 @@ class CPW_coupler:
         have length equal to `len(cpw) + 1`.
     """
 
-    def __init__(self,nodes,gap,cpw,l):
+    def __init__(self,nodes,gap,cpw,l,phi_ext=None):
         if len(nodes)!=4:
             raise ValueError ("The component must be connected to 4 nodes")
         if len(gap) != len(cpw) + 1:
             raise ValueError(
                 f"`gap` must have length equal to `len(cpw) + 1`. Got len(gap) = {len(gap)}, len(cpw) = {len(cpw)}"
             )
+        if phi_ext is None:
+            phi_ext = []
+        elif len(phi_ext) != 4:
+            raise ValueError(f"phi_ext must have exactly 4 values, got {len(phi_ext)}")
         self.nodes=nodes
         self.gap=gap
         self.cpw=cpw
         self.l=l #[udm]=m
+        self.phi_ext=phi_ext
         self.epsilon_eff=(1+constants.epsilon_r)/2 #for silicon substrate
         self.v=constants.c/np.sqrt(self.epsilon_eff)
         self.C, self.L = self.CL_matrices()

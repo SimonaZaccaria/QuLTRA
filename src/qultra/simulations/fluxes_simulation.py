@@ -8,6 +8,7 @@ from ..core import QCircuit
 from ..components.junction import J
 from ..components.inductor import L
 from ..components.cpw_transmission_line import CPW
+from ..components.cpw_coupler import CPW_coupler
 
 
 # ---------------------------------------------------------------------------
@@ -37,8 +38,8 @@ def _phase_fixed_eigenvectors(circuit: QCircuit):
 
 
 def _find_indices(circuit: QCircuit):
-    """Indici nella netlist di: tutte le giunzioni, induttori con flusso, CPW con flusso."""
-    junction_index, inductor_index, cpw_index = [], [], []
+    """Indici nella netlist di: tutte le giunzioni, induttori con flusso, CPW con flusso, coupler con flusso."""
+    junction_index, inductor_index, cpw_index, coupler_index = [], [], [], []
     for i, comp in enumerate(circuit.netlist):
         if isinstance(comp, J):
             junction_index.append(i)
@@ -48,7 +49,12 @@ def _find_indices(circuit: QCircuit):
             if len(comp.phi_ext) != 2:
                 raise ValueError("phi_ext of a CPW must be [phase at x=0 (node_plus), phase at x=l (node_minus)]")
             cpw_index.append(i)
-    return junction_index, inductor_index, cpw_index
+        elif isinstance(comp, CPW_coupler) and _has_flux(comp.phi_ext):
+            if len(comp.phi_ext) != 4:
+                raise ValueError("phi_ext of a CPW_coupler must be [line 0 at x=0, line 0 at x=l, "
+                                 "line 1 at x=0, line 1 at x=l] (same order as nodes)")
+            coupler_index.append(i)
+    return junction_index, inductor_index, cpw_index, coupler_index
 
 
 # ---------------------------------------------------------------------------
@@ -121,6 +127,31 @@ def _cpw_zpf_currents(circuit: QCircuit, cpw_index, vecs, E_tot):
     return I0, Il
 
 
+def _coupler_zpf_currents(circuit: QCircuit, coupler_index, vecs, E_tot):
+    """
+    Correnti di punto zero con segno [A] ai quattro estremi dei coupler con flusso.
+
+    I[m, j, :] = [linea 0 in x=0, linea 0 in x=l, linea 1 in x=0, linea 1 in x=l]
+    (stesso ordine di nodes e di phi_ext). Verso positivo: da x=0 verso x=l
+    (convenzione di CPW_coupler.current). Normalizzazione e segno come per le CPW.
+    """
+    lam = circuit.complex_frequencies()
+    comp = circuit.netlist
+    I = np.zeros((len(lam), len(coupler_index), 4))
+    for m, z in enumerate(lam):
+        v = vecs[m]
+        norm = np.sqrt(constants.hbar * z.imag / (4 * E_tot[m]))
+        for j, k in enumerate(coupler_index):
+            c = comp[k]
+            V = [v[node] for node in c.nodes]
+            I_0 = np.asarray(c.current(V, z, 0.0)).ravel()   # [linea 0, linea 1] in x=0
+            I_l = np.asarray(c.current(V, z, c.l)).ravel()   # [linea 0, linea 1] in x=l
+            for e, Ie in enumerate((I_0[0], I_l[0], I_0[1], I_l[1])):
+                sign = 1.0 if (1j * Ie).real >= 0 else -1.0
+                I[m, j, e] = norm * abs(Ie) * sign
+    return I
+
+
 # ---------------------------------------------------------------------------
 # Hamiltoniana
 # ---------------------------------------------------------------------------
@@ -133,6 +164,8 @@ def fluxes_hamiltonian(circuit: QCircuit, excitations):
       - L.phi_ext   : numero
       - J.phi_ext   : numero (entra come cos(phi/N + phi_ext))
       - CPW.phi_ext : [fase all'estremo x=0 (node_plus), fase all'estremo x=l (node_minus)]
+      - CPW_coupler.phi_ext : [linea 0 in x=0, linea 0 in x=l, linea 1 in x=0, linea 1 in x=l]
+                              (stesso ordine di nodes)
     """
     modes = circuit.mode_frequencies()  # GHz
 
@@ -146,7 +179,7 @@ def fluxes_hamiltonian(circuit: QCircuit, excitations):
         raise ValueError("excitations must be a number or a list of numbers")
 
     comp = circuit.netlist
-    junction_index, inductor_index, cpw_index = _find_indices(circuit)
+    junction_index, inductor_index, cpw_index, coupler_index = _find_indices(circuit)
 
     # quantita' calcolate una sola volta
     vecs = _phase_fixed_eigenvectors(circuit)
@@ -184,6 +217,14 @@ def fluxes_hamiltonian(circuit: QCircuit, excitations):
             phi_0, phi_l = comp[k].phi_ext
             for m, a in enumerate(operators):
                 H_lin += scaling_cpw * (phi_0 * I0[m, j] + phi_l * Il[m, j]) * (a + a.dag())
+
+    # --- coupler con flusso: stesso termine delle CPW ai quattro estremi
+    if coupler_index:
+        I_c = _coupler_zpf_currents(circuit, coupler_index, vecs, E_tot)
+        for j, k in enumerate(coupler_index):
+            phis = np.asarray(comp[k].phi_ext, dtype=float)
+            for m, a in enumerate(operators):
+                H_lin += scaling_cpw * float(phis @ I_c[m, j]) * (a + a.dag())
 
     if not junction_index:
         return 0.5 * (H_lin + H_lin.dag())  # elimina residui numerici non hermitiani

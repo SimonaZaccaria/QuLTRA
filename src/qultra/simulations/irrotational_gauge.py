@@ -49,29 +49,29 @@ def _max_node(netlist):
 def _equivalent_CPW_circuit(comp, new_node):
     """
     T equivalente di una CPW: L(node_minus, new) - C(new, 0) - L(new, node_plus).
-    I valori sono quelli fisici della linea (i b non dipendono da essi, ma cosi' il sistema e' ben condizionato).
     Il primo induttore sta all'estremo x=l (node_minus), il secondo all'estremo x=0 (node_plus).
+    I valori sono arbitrari: il b della capacita' centrale e' sempre nullo e viene tolto dal sistema,
+    e le induttanze non entrano nei vincoli irrotazionali.
     """
-    L_half = comp.Z0 * comp.l / comp.v / 2
-    C_line = comp.l / (comp.Z0 * comp.v)
-    return [L(comp.node_minus, new_node, L_half), C(new_node, 0, C_line), L(new_node, comp.node_plus, L_half)]
+    C_value = 1
+    L_value = 1
+    return [L(comp.node_minus, new_node, L_value), C(new_node, 0, C_value), L(new_node, comp.node_plus, L_value)]
 
 
 def _equivalent_CPW_coupler_circuit(comp, new_node1, new_node2):
     """
-    Equivalente del coupler: un T per ciascuna linea + capacita' mutua tra i nodi centrali.
-    nodes = [linea0 x=0, linea0 x=l, linea1 x=0, linea1 x=l] (stesso ordine di CPW_coupler.Y).
+    Equivalente del coupler: un T per ciascuna linea + capacita' tra i due nodi centrali.
+    nodes = [linea 0 x=0, linea 0 x=l, linea 1 x=0, linea 1 x=l] (stesso ordine di CPW_coupler.current).
+    Ogni T e' orientato come quello della CPW: L(estremo x=l, centro), L(centro, estremo x=0),
+    cosi' il verso positivo della corrente va da x=0 a x=l, come in CPW_coupler.current.
+    I valori sono arbitrari: i b delle tre capacita' interne sono sempre nulli e vengono tolti dal sistema.
     """
-    Cm = comp.C * comp.l                     # matrice di Maxwell per l'intera lunghezza
-    C12 = abs(Cm[0, 1])
-    C1g = max(Cm[0, 0] - C12, 1e-3 * Cm[0, 0])
-    C2g = max(Cm[1, 1] - C12, 1e-3 * Cm[1, 1])
-    L1 = comp.L[0, 0] * comp.l / 2
-    L2 = comp.L[1, 1] * comp.l / 2
+    C_value = 1
+    L_value = 1
     n = comp.nodes
-    return [L(n[0], new_node1, L1), C(new_node1, 0, C1g), L(new_node1, n[1], L1),
-            L(n[2], new_node2, L2), C(new_node2, 0, C2g), L(new_node2, n[3], L2),
-            C(new_node1, new_node2, C12)]
+    return [L(n[1], new_node1, L_value), C(new_node1, 0, C_value), L(new_node1, n[0], L_value),
+            L(n[3], new_node2, L_value), C(new_node2, 0, C_value), L(new_node2, n[2], L_value),
+            C(new_node1, new_node2, C_value)]
 
 
 def _equivalent_netlist(netlist):
@@ -86,7 +86,10 @@ def _equivalent_netlist(netlist):
         id(componente originale) -> dict con gli indici dei rami equivalenti:
           C, L, J     : {'branch': i}
           CPW         : {'x_l': i_L1, 'x_0': i_L2, 'path': [i_L1, i_L2]}
-          CPW_coupler : {'lines': [[i_L1, i_L2], [i_L3, i_L4]]}
+          CPW_coupler : {'lines': [[i_L1, i_L2], [i_L3, i_L4]],
+                         'ends': [linea0 x=0, linea0 x=l, linea1 x=0, linea1 x=l]}
+          CPW e CPW_coupler hanno anche 'zero' (capacita' interne, b = 0) e
+          'internal_nodes' (nodi centrali dei T).
     """
     reduced_netlist = _reduce_netlist(netlist) if _there_is_R(netlist) else netlist
 
@@ -98,11 +101,15 @@ def _equivalent_netlist(netlist):
         if isinstance(comp, CPW):
             max_node += 1
             equivalent_netlist.extend(_equivalent_CPW_circuit(comp, max_node))
-            mapping[id(comp)] = {'x_l': start, 'x_0': start + 2, 'path': [start, start + 2]}
+            mapping[id(comp)] = {'x_l': start, 'x_0': start + 2, 'path': [start, start + 2],
+                                 'zero': [start + 1], 'internal_nodes': [max_node]}
         elif isinstance(comp, CPW_coupler):
             max_node += 2
             equivalent_netlist.extend(_equivalent_CPW_coupler_circuit(comp, max_node - 1, max_node))
-            mapping[id(comp)] = {'lines': [[start, start + 2], [start + 3, start + 5]]}
+            mapping[id(comp)] = {'lines': [[start, start + 2], [start + 3, start + 5]],
+                                 'ends': [start + 2, start, start + 5, start + 3],
+                                 'zero': [start + 1, start + 4, start + 6],
+                                 'internal_nodes': [max_node - 1, max_node]}
         else:
             equivalent_netlist.append(comp)
             mapping[id(comp)] = {'branch': start}
@@ -407,22 +414,37 @@ def irrotational_b(netlist, loops):
     graph.add_edges_from((c.node_minus, c.node_plus) for c in eq_netlist)
     n_loops = nb - len(node_index) + nx.number_connected_components(graph)
 
+    # b noti a priori: capacita' interne dei T di CPW e coupler (sempre nulli).
+    # Si tolgono le loro colonne e le equazioni dei nodi centrali (che contengono solo quei b).
+    zero_cols = sorted({k for m in mapping.values() for k in m.get('zero', [])})
+    keep_cols = [k for k in range(nb) if k not in zero_cols]
+    drop_rows = {node_index[n] - 1 for m in mapping.values() for n in m.get('internal_nodes', [])}
+
     # vincoli di nodo: sum_k C_k b_k = 0 su ogni nodo con almeno una capacita'
     K = W.T @ _Ced(eq_netlist)
+    K = K[[r for r in range(nn) if r not in drop_rows]][:, keep_cols]
     norms = np.abs(K).max(axis=1)
     if np.any(norms == 0):
         print("Warning: some nodes have no capacitance; the b distribution among their inductive branches "
               "is not unique (minimum-norm solution chosen, physically equivalent).")
     K = K[norms > 0] / norms[norms > 0, None]
 
+    # vincoli di loop: i primi len(loops) hanno flusso unitario, gli altri flusso nullo
     G = _G_matrix(eq_netlist, mapping, loops, n_loops)
+    rhs_G = np.zeros((G.shape[0], len(loops)))
+    rhs_G[:len(loops)] = np.eye(len(loops))
+    G = G[:, keep_cols]
+    nonzero = np.any(G != 0, axis=1)          # il loop capacitivo del coupler diventa 0 = 0
+    G, rhs_G = G[nonzero], rhs_G[nonzero]
 
     A = np.vstack([K, G])
-    rhs = np.zeros((A.shape[0], len(loops)))
-    rhs[K.shape[0]:K.shape[0] + len(loops), :] = np.eye(len(loops))
-    B, *_ = np.linalg.lstsq(A, rhs, rcond=None)
-    if not np.allclose(A @ B, rhs, atol=1e-9):
+    rhs = np.vstack([np.zeros((K.shape[0], len(loops))), rhs_G])
+    B_red, *_ = np.linalg.lstsq(A, rhs, rcond=None)
+    if not np.allclose(A @ B_red, rhs, atol=1e-9):
         raise RuntimeError("The irrotational constraints have no solution")
+
+    B = np.zeros((nb, len(loops)))
+    B[keep_cols] = B_red
     B[np.abs(B) < 1e-12] = 0.0
     return B, eq_netlist, mapping
 
@@ -436,6 +458,7 @@ def irrotational_phi_ext(netlist, loops):
     dict : componente -> phi_ext
         J, L : numero
         CPW  : [fase in x=0 (node_plus), fase in x=l (node_minus)]
+        CPW_coupler : [linea 0 x=0, linea 0 x=l, linea 1 x=0, linea 1 x=l] (stesso ordine di nodes)
     I rami capacitivi non compaiono (il loro b non entra nell'Hamiltoniana).
     """
     loops = _as_pairs(loops)
@@ -453,15 +476,14 @@ def irrotational_phi_ext(netlist, loops):
         elif isinstance(comp, CPW):
             result[comp] = [float(b_tot[m['x_0']]), float(b_tot[m['x_l']])]
         elif isinstance(comp, CPW_coupler):
-            if np.any(np.abs(b_tot[sum(m['lines'], [])]) > 1e-12):
-                raise NotImplementedError("Non-zero external flux on a CPW_coupler line is not supported")
+            result[comp] = [float(b_tot[k]) for k in m['ends']]
     return result
 
 
 def assign_irrotational_fluxes(netlist, loops):
     """
     Calcola i flussi esterni nel gauge irrotazionale e li assegna ai componenti della netlist
-    di partenza (J, L, CPW), cosi' la simulazione dell'Hamiltoniana li usa direttamente.
+    di partenza (J, L, CPW, CPW_coupler), cosi' la simulazione dell'Hamiltoniana li usa direttamente.
 
     phi_ext finale = phi_ext statico assegnato dall'utente + sum_e b(e) * phi_ext(e).
     Il valore statico viene salvato in comp._phi_ext_static alla prima chiamata, quindi la
@@ -478,16 +500,17 @@ def assign_irrotational_fluxes(netlist, loops):
     dynamic = irrotational_phi_ext(netlist, loops)
 
     for comp in netlist:
-        if not isinstance(comp, (J, L, CPW)):
+        if not isinstance(comp, (J, L, CPW, CPW_coupler)):
             continue
         if not hasattr(comp, "_phi_ext_static"):
             comp._phi_ext_static = deepcopy(comp.phi_ext)
         static = comp._phi_ext_static
         dyn = dynamic.get(comp)
 
-        if isinstance(comp, CPW):
-            static_arr = np.zeros(2) if len(static) == 0 else np.asarray(static, dtype=float)
-            dyn_arr = np.zeros(2) if dyn is None else np.asarray(dyn, dtype=float)
+        if isinstance(comp, (CPW, CPW_coupler)):
+            n_ends = 2 if isinstance(comp, CPW) else 4
+            static_arr = np.zeros(n_ends) if len(static) == 0 else np.asarray(static, dtype=float)
+            dyn_arr = np.zeros(n_ends) if dyn is None else np.asarray(dyn, dtype=float)
             total = static_arr + dyn_arr
             comp.phi_ext = [] if (len(static) == 0 and not np.any(total != 0)) else [float(x) for x in total]
         else:

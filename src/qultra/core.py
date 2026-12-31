@@ -668,7 +668,7 @@ class QCircuit:
         for comp in self.netlist:
             if isinstance(comp, (J, L)) and comp.phi_ext != 0:
                 return True
-            if isinstance(comp, CPW) and comp.phi_ext and np.any(np.asarray(comp.phi_ext) != 0):
+            if isinstance(comp, (CPW, CPW_coupler)) and comp.phi_ext and np.any(np.asarray(comp.phi_ext) != 0):
                 return True
         return False
             
@@ -676,7 +676,8 @@ class QCircuit:
     def hamiltonian(self,excitations,taylor=False,order=4):
         from .simulations.nofluxes_simulation import nofluxes_hamiltonian
         from .simulations.fluxes_simulation import fluxes_hamiltonian
-        from .simulations.irrotational import assign_irrotational_fluxes
+        from .simulations.irrotational_gauge import assign_irrotational_fluxes
+
 
         if self.loops:
             assign_irrotational_fluxes(self.netlist, self.loops)
