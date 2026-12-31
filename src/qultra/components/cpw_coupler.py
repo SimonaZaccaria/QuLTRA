@@ -57,7 +57,7 @@ class CPW_coupler:
         List of CPW segments' width [um]
     l : float
         Physical length of the coupler [m].
-     phi_ext : list of float, optional
+    phi_ext : list of float, optional
         External applied phase at the four ends of the two lines, in the same order as the nodes. Default is None.
 
     Attributes
